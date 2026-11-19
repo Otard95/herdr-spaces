@@ -5,7 +5,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand, agents, focused } from "herdr";
+import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -31,6 +31,10 @@ const RAIL_CELL = 32;
 // stays readable instead of turning into an ellipsis next to a long branch.
 const SIDE_MIN = 48;
 const railCell = (el) => h_flex().flex_none().justify_center().child(el);
+// One level of nesting: wide enough that a child's icon lines up with its parent's name.
+const INDENT = 27;
+// Where a level's guide line runs: under the middle of its parent's icon.
+const GUIDE = 16;
 const where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // Changes made outside Herdr (an editor's save, a commit in another app): looked
@@ -41,12 +45,69 @@ const FALLBACK = 60000;
 // past a machine core's 16 running execs, and those spaces wait for FALLBACK.
 const AT_ONCE = 6;
 
-// Both runs, finished: a place isn't done while one of its runs still holds a slot.
-async function both(a, b) {
-  const done = await Promise.allSettled([a, b]);
+// Every run, finished: a place isn't done while one of its runs still holds a slot.
+async function both(...runs) {
+  const done = await Promise.allSettled(runs);
   const failed = done.find((d) => d.status === "rejected");
   if (failed) throw failed.reason;
   return done.map((d) => d.value);
+}
+
+const segments = (path) => path.split("/").filter(Boolean);
+
+// A remote's place as [host, owner..., repo], from `git remote -v`: origin, else the first.
+function remoteOf(out) {
+  const lines = out.split("\n").map((l) => l.split(/\s+/)).filter((l) => l[2] === "(fetch)");
+  const url = (lines.find((l) => l[0] === "origin") ?? lines[0])?.[1];
+  if (!url) return null;
+  const bare = url.replace(/\/+$/, "").replace(/\.git$/, "");
+  const scp = bare.match(/^[^/:]+@([^:/]+):(.+)$/);
+  const web = bare.match(/^[a-z+]+:\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?\/(.+)$/);
+  const [, host, path] = scp ?? web ?? [null, null, bare];
+  const parts = [...(host ? [host] : []), ...segments(path)];
+  return parts.length ? parts : null;
+}
+
+// A space's name for each row, by the most telling of: a worktree (its repo's name and
+// its path in the project, the folder holding the main checkout), the remote's repo, the
+// folder. Names that two spaces share take more of their path, and the branch, until they differ.
+// `ps`: panes(), read once by the caller.
+function names(rows, ps) {
+  const parts = rows.map(({ w, g, tree }) => {
+    if (w.named) return null;
+    if (!g) {
+      const folder = place(w, ps);
+      return { path: folder ? segments(folder) : [], first: w.name, branch: null };
+    }
+    const path = g.remote ?? segments(g.main);
+    if (!g.linked) return { path, branch: g.branch };
+    const project = g.main.replace(/\/[^/]+$/, "");
+    const tail = g.top.startsWith(`${project}/`) ? g.top.slice(project.length + 1) : base(g.top);
+    return { path, tail, branch: g.branch, nested: Boolean(tree) };
+  });
+  const level = parts.map(() => 1);
+  const branch = parts.map(() => false);
+  const label = (i) => {
+    const p = parts[i];
+    const head = level[i] === 1 && p.first ? p.first : p.path.slice(-level[i]).join("/") || p.first || "";
+    // Nested under its repo's row, a worktree needs only its own path.
+    const name = p.tail ? (p.nested ? p.tail : `${head}/${p.tail}`) : head;
+    return branch[i] && p.branch ? `${name} \u00b7 ${p.branch}` : name;
+  };
+  for (let round = 0; round < 8; round++) {
+    const seen = {};
+    parts.forEach((p, i) => { if (p) (seen[label(i)] ??= []).push(i); });
+    let grew = false;
+    for (const same of Object.values(seen)) {
+      if (same.length < 2) continue;
+      for (const i of same) {
+        if (level[i] < parts[i].path.length) { level[i]++; grew = true; }
+        if (!branch[i] && parts[i].branch) { branch[i] = true; grew = true; }
+      }
+    }
+    if (!grew) break;
+  }
+  return Object.fromEntries(rows.map((r, i) => [r.w.id, parts[i] ? label(i) : r.w.name]));
 }
 
 // What a stored color name looks like on an avatar (the same in every mod
@@ -66,6 +127,26 @@ export function tone(t, status) {
 function icon(p, size, color) {
   if (!p?.icon) return null;
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
+}
+
+// Same as the shipped tabs mod: drops a status glyph, keeps a leading bracket or quote.
+const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+
+// A tab's name and, for an agent, its live title when that says more, as the shipped tabs mod names them.
+// An unnamed agent tab shows only its title: the icon already names the program.
+function tabLabel(tab, lead) {
+  const prog = lead?.program?.name;
+  const name = tab.named ? tab.name : prog ?? "Terminal";
+  if (!lead?.program?.agent) return { name, detail: null };
+  // pi's title is "π - <session> - <folder>": the icon already names pi, and the space the folder.
+  const raw = clean(lead.title);
+  const pi = /^π\s*-\s*/.test(raw);
+  const live = pi ? raw.replace(/^π\s*-\s*/, "").replace(/\s+-\s+[^-]*$/, "") : raw;
+  // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
+  const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const telling = live && live !== lead.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
+  if (!telling) return { name, detail: null };
+  return tab.named ? { name, detail: live } : { name: live, detail: null };
 }
 
 function agentStatus(t, status) {
@@ -101,9 +182,9 @@ export default class Spaces extends View {
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
     this.handle = cx.focus_handle();
-    // What the keyboard points at while the list has focus: "s:<space>" or "a:<agent address>".
+    // What the keyboard points at while the list has focus: "s:<space>" or "t:<tab>".
     this.cursor = null;
-    // Unfolded spaces show all their agents; folded ones only agents that need you or finished unseen.
+    // Unfolded spaces show all their tabs; folded ones only tabs with an agent that needs you or finished unseen.
     try { this.open = new Set(JSON.parse(localStorage.getItem("spaces.open") ?? "[]")); } catch { this.open = new Set(); }
     const active = spaces().find((s) => s.active);
     if (active) this.open.add(active.id);
@@ -111,10 +192,10 @@ export default class Spaces extends View {
       for (;;) {
         if (await nextCommand() !== "focus") continue;
         this.handle.focus();
-        // Start on the agent in front, when the list shows it; else on the active space.
-        const shown = focused()?.agent;
+        // Start on the tab in front, when the list shows it; else on the active space.
         const active = spaces().find((s) => s.active);
-        this.cursor = this.reachable().some((it) => it.key === `a:${shown}`) ? `a:${shown}`
+        const tab = active?.tabs.find((c) => c.active);
+        this.cursor = this.reachable().some((it) => it.key === `t:${tab?.id}`) ? `t:${tab.id}`
           : active ? `s:${active.id}` : null;
         cx.notify();
       }
@@ -279,13 +360,15 @@ export default class Spaces extends View {
       }
       // The repo's own .git folder names it; a worktree's top differs from it.
       const top = r.stdout.replace(/\n$/, ""), repo = common.stdout.replace(/\n$/, "");
-      const [branch, counts] = await both(
+      const [branch, counts, remotes] = await both(
         exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
         exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
+        exec("git", ["remote", "-v"], { cwd, on }),
       );
       const name = repo.endsWith("/.git") ? base(repo.slice(0, -5)) : base(repo).replace(/\.git$/, "");
       const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];
-      const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git` };
+      const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git`,
+        top, main: repo.replace(/\/\.git$/, "").replace(/\.git$/, ""), remote: remotes.code === 0 ? remoteOf(remotes.stdout) : null };
       this.git[key] = info;
       if (!on) this.watch(repo, cx);
     } catch {
@@ -317,9 +400,23 @@ export default class Spaces extends View {
     });
   }
 
-  // The agents listed under a space.
-  agentsOf(id, all = agents()) {
-    return all.filter((a) => a.space === id && (this.open.has(id) || a.status === "blocked" || a.status === "done"));
+  // The tabs listed under a space.
+  tabsOf(w) {
+    return (w.tabs ?? []).filter((c) => this.open.has(w.id) || c.status === "blocked" || c.status === "done");
+  }
+
+  // Rows to draw: a worktree folds away with its repo's space, unless a tab in it needs you.
+  visible(rows) {
+    return rows.filter((r) => !r.parent || this.open.has(r.parent) || this.tabsOf(r.w).length > 0);
+  }
+
+  // Indent guides: a line under each parent's icon, so a row's depth reads at a glance.
+  nest(depth, height, t, el) {
+    if (!depth) return el;
+    return h_flex().h(height).flex_none()
+      .children(Array.from({ length: depth }, () => div().w(INDENT).h_full().flex_none()
+        .child(div().ml(GUIDE).h_full().border_l(1).border_color(t.border))))
+      .child(el.flex_1().min_w(0));
   }
 
   setOpen(id, open) {
@@ -327,13 +424,17 @@ export default class Spaces extends View {
     localStorage.setItem("spaces.open", JSON.stringify([...this.open]));
   }
 
-  // What the keyboard can reach, in list order: spaces not under a folded machine, and their listed agents.
+  // What the keyboard can reach, in list order: spaces not under a folded machine, and their listed tabs.
   reachable() {
-    const all = agents();
-    return this.ordered().filter((r) => !this.folded.has(r.w.machine ?? null)).flatMap((r) => [
-      { key: `s:${r.w.id}`, space: r.w.id },
-      ...this.agentsOf(r.w.id, all).map((a) => ({ key: `a:${a.address}`, space: r.w.id, agent: a })),
+    return this.visible(this.ordered()).filter((r) => !this.folded.has(r.w.machine ?? null)).flatMap((r) => [
+      { key: `s:${r.w.id}`, space: r.w.id, parent: r.parent },
+      ...this.tabsOf(r.w).map((c) => ({ key: `t:${c.id}`, space: r.w.id, tab: c.id })),
     ]);
+  }
+
+  selectTab(space, tab) {
+    run("space.select", { id: space });
+    run("tab.select", { id: tab });
   }
 
   key(e, cx) {
@@ -342,22 +443,21 @@ export default class Spaces extends View {
     const it = items[at];
     const leave = () => run("pane.go", { direction: "right" });
     const open = () => {
-      if (it?.agent) run("pane.focus", { pane: it.agent.pane });
-      else {
-        if (it) run("space.select", { id: it.space });
-        leave();
-      }
+      if (it?.tab) this.selectTab(it.space, it.tab);
+      else if (it) run("space.select", { id: it.space });
+      leave();
     };
     const k = e.keystroke;
     if (k === "j") this.cursor = items[Math.min(at + 1, items.length - 1)]?.key ?? null;
     else if (k === "k") this.cursor = items[Math.max(at - 1, 0)]?.key ?? null;
     else if (k === "l") {
-      const folded = it && !it.agent && !this.open.has(it.space) && agents().some((a) => a.space === it.space);
+      const folded = it && !it.tab && !this.open.has(it.space);
       if (folded) this.setOpen(it.space, true);
       else open();
     } else if (k === "h") {
-      if (it?.agent) this.cursor = `s:${it.space}`;
-      else if (it) this.setOpen(it.space, false);
+      if (it?.tab) this.cursor = `s:${it.space}`;
+      else if (it && this.open.has(it.space)) this.setOpen(it.space, false);
+      else if (it?.parent) this.cursor = `s:${it.parent}`;
     } else if (k === "enter") open();
     else if (k === "escape" || k === "ctrl-l") leave();
     else return;
@@ -365,16 +465,16 @@ export default class Spaces extends View {
     cx.notify();
   }
 
-  agentRow(a, t) {
-    const pic = icon(a.program, 14, t.foreground);
-    const name = a.program?.name || a.app || a.title || a.address;
-    const shown = a.address === focused()?.agent;
-    return h_flex()
-      .id(`ag-${a.address}`)
-      // Starts under the space's name: the avatar's column (8 + 18 + 9 px) stays the space's own.
-      .ml(26)
-      .pl(9)
-      .pr(8)
+  // `ps`: panes(), read once by the caller.
+  tabRow(w, c, t, ps, depth) {
+    const mine = ps.filter((p) => p.tab === c.id);
+    const lead = mine.find((p) => p.program?.agent) ?? mine.find((p) => p.focused) ?? mine[0];
+    const pic = icon(lead?.program, 14, t.foreground);
+    const { name, detail } = tabLabel(c, lead);
+    const shown = w.active && c.active;
+    return this.nest(depth, 28, t, h_flex()
+      .id(`tab-${c.id}`)
+      .px(8)
       .h(28)
       .flex_none()
       .gap(8)
@@ -384,12 +484,12 @@ export default class Spaces extends View {
       .cursor_pointer()
       .when(shown, (el) => el.bg(t.selected))
       .when(!shown, (el) => el.hover((s) => s.bg(t.hover)))
-      .when(this.cursor === `a:${a.address}` && this.handle.is_focused(), (el) => el.border_1().border_color(t.accent))
-      .on_click(() => run("pane.focus", { pane: a.pane }))
+      .when(this.cursor === `t:${c.id}` && this.handle.is_focused(), (el) => el.border_1().border_color(t.accent))
+      .on_click(() => this.selectTab(w.id, c.id))
       .when(Boolean(pic), (el) => el.child(pic))
       .child(div().flex_initial().min_w(0).truncate().text_color(shown ? t.foreground : t.muted).child(name))
-      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(a.tab_name))
-      .child(agentStatus(t, a.status));
+      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(detail ?? ""))
+      .when(Boolean(c.status), (el) => el.child(agentStatus(t, c.status))));
   }
 
   menu(w) {
@@ -418,7 +518,7 @@ export default class Spaces extends View {
       if (!r.g || r.g.linked || placed.has(r.g.repo)) continue;
       placed.add(r.g.repo);
       const kids = list.filter((k) => nested(k) && k.g.repo === r.g.repo);
-      kids.forEach((k, n) => out.push({ ...k, tree: n === kids.length - 1 ? "└─" : "├─" }));
+      kids.forEach((k, n) => out.push({ ...k, parent: r.w.id, tree: n === kids.length - 1 ? "└─" : "├─" }));
     }
     // Simulate the batch so later indexes include earlier moves. An attempted
     // write can lose a sync conflict: allow the echo to settle before retrying.
@@ -444,10 +544,17 @@ export default class Spaces extends View {
 
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed) {
-    const rows = this.ordered();
-    const all = agents();
-    const draw = (r) => (collapsed ? [this.compact(r, t)] : [this.row(r, t, all), ...this.agentsOf(r.w.id, all).map((a) => this.agentRow(a, t))]);
-    // Agent rows sit between spaces, so a space's place among the children counts the rows above it.
+    const all = this.ordered();
+    const rows = collapsed ? all : this.visible(all);
+    const ps = panes();
+    this.names = names(all, ps);
+    this.parents = new Set(all.map((r) => r.parent).filter(Boolean));
+    const draw = (r) => {
+      if (collapsed) return [this.compact(r, t)];
+      const depth = r.tree ? 1 : 0;
+      return [this.nest(depth, rowHeight(r), t, this.row(r, t)), ...this.tabsOf(r.w).map((c) => this.tabRow(r.w, c, t, ps, depth + 1))];
+    };
+    // Tab rows sit between spaces, so a space's place among the children counts the rows above it.
     const flat = (list) => {
       const parts = list.map(draw);
       const i = list.findIndex((r) => r.w.active);
@@ -534,16 +641,11 @@ export default class Spaces extends View {
     });
   }
 
-  // Only what's unusual, after the name: "herdr \u00b7 spike \u21912 \u21931". The repo or
-  // branch goes when the name already says it (a worktree is named after its branch),
-  // and master/main go: nearly every space is on one. When the row is full, it
-  // and the name both start from their text's width and give way in proportion.
-  gitTail(g, tree, name, t) {
+  // After the name: the branch, unless the name already ends with it, then ahead/behind.
+  // When the row is full, it and the name both start from their text's width and give way in proportion.
+  gitTail(g, name, t) {
     const raw = g.branch ?? "detached";
-    const same = (a) => a.toLowerCase() === name.toLowerCase();
-    const branch = same(raw) || raw === "master" || raw === "main" ? "" : raw;
-    const repo = tree || same(g.name) ? "" : g.name;
-    const where = [repo, branch].filter(Boolean).join(" \u00b7 ");
+    const where = name === raw || name.endsWith(`/${raw}`) || name.endsWith(` \u00b7 ${raw}`) ? "" : raw;
     return h_flex()
       .flex_auto()
       .min_w(where ? SIDE_MIN : 0)
@@ -557,10 +659,11 @@ export default class Spaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t, all = agents()) {
+  row({ w, i, g, tree }, t) {
     const on = w.active;
     const pointed = this.cursor === `s:${w.id}` && this.handle.is_focused();
-    const hasAgents = all.some((a) => a.space === w.id);
+    const label = this.names?.[w.id] ?? w.name;
+    const hasTabs = (w.tabs ?? []).length > 0 || this.parents?.has(w.id);
     const isOpen = this.open.has(w.id);
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
     const colors = shared("space.colors") ?? {};
@@ -611,11 +714,11 @@ export default class Spaces extends View {
         h_flex()
           .gap(9)
           .items_center()
-          .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree, el => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child([...w.name][0]?.toUpperCase() ?? "?")))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
-          .when(hasAgents, (el) => el.child(div().id(`space-fold-${w.id}`).flex_none().p(2).rounded(4).text_color(t.dim)
+          .when(Boolean(tree), el => el.child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
+          .when(!tree, el => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child([...label][0]?.toUpperCase() ?? "?")))
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(label))
+          .child(g ? this.gitTail(g, label, t) : div().flex_1())
+          .when(hasTabs, (el) => el.child(div().id(`space-fold-${w.id}`).flex_none().p(2).rounded(4).text_color(t.dim)
             .hover((s) => s.bg(t.hover).text_color(t.foreground))
             // On mouse down, so the row's own press (select, drag) never starts.
             .on_mouse_down("left", (_e, cx) => {
