@@ -6,6 +6,8 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand } from "herdr";
+import { Store } from "./lib/store.js";
+import { readGit } from "./lib/git.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -45,28 +47,7 @@ const FALLBACK = 60000;
 // past a machine core's 16 running execs, and those spaces wait for FALLBACK.
 const AT_ONCE = 6;
 
-// Every run, finished: a place isn't done while one of its runs still holds a slot.
-async function both(...runs) {
-  const done = await Promise.allSettled(runs);
-  const failed = done.find((d) => d.status === "rejected");
-  if (failed) throw failed.reason;
-  return done.map((d) => d.value);
-}
-
 const segments = (path) => path.split("/").filter(Boolean);
-
-// A remote's place as [host, owner..., repo], from `git remote -v`: origin, else the first.
-function remoteOf(out) {
-  const lines = out.split("\n").map((l) => l.split(/\s+/)).filter((l) => l[2] === "(fetch)");
-  const url = (lines.find((l) => l[0] === "origin") ?? lines[0])?.[1];
-  if (!url) return null;
-  const bare = url.replace(/\/+$/, "").replace(/\.git$/, "");
-  const scp = bare.match(/^[^/:]+@([^:/]+):(.+)$/);
-  const web = bare.match(/^[a-z+]+:\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?\/(.+)$/);
-  const [, host, path] = scp ?? web ?? [null, null, bare];
-  const parts = [...(host ? [host] : []), ...segments(path)];
-  return parts.length ? parts : null;
-}
 
 // A space's name for each row, by the most telling of: a worktree (its repo's name and
 // its path in the project, the folder holding the main checkout), the remote's repo, the
@@ -182,6 +163,8 @@ export default class Spaces extends View {
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
     this.handle = cx.focus_handle();
+    // Git facts per space for every mod: this mod is the only one that asks git.
+    this.store = new Store("spaces", { shared, setShared });
     // What the keyboard points at while the list has focus: "s:<space>" or "t:<tab>".
     this.cursor = null;
     // Unfolded spaces show all their tabs; folded ones only tabs with an agent that needs you or finished unseen.
@@ -344,33 +327,17 @@ export default class Spaces extends View {
     this.checked[key] = Date.now();
     this.unsure.delete(key);
     try {
-      // Ref-only reads avoid scanning the worktree or waking its index watch.
-      // Two reads: a folder name may itself contain a newline.
-      const [r, common] = await both(
-        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
-        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
-      );
-      if (r.code !== 0 || common.code !== 0) {
-        // Only git's own "no" is remembered as no repo; anything else is asked again.
-        if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
-          this.unsure.add(key);
-          this.git[key] ??= null;
-        } else this.git[key] = null;
+      // Null: git's own "not a repository". Anything else rejects, and is asked again later.
+      const facts = await readGit(exec, cwd, on);
+      if (!facts) {
+        this.git[key] = null;
         return;
       }
-      // The repo's own .git folder names it; a worktree's top differs from it.
-      const top = r.stdout.replace(/\n$/, ""), repo = common.stdout.replace(/\n$/, "");
-      const [branch, counts, remotes] = await both(
-        exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
-        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
-        exec("git", ["remote", "-v"], { cwd, on }),
-      );
-      const name = repo.endsWith("/.git") ? base(repo.slice(0, -5)) : base(repo).replace(/\.git$/, "");
-      const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];
-      const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git`,
-        top, main: repo.replace(/\/\.git$/, "").replace(/\.git$/, ""), remote: remotes.code === 0 ? remoteOf(remotes.stdout) : null };
-      this.git[key] = info;
-      if (!on) this.watch(repo, cx);
+      // The shared .git folder, in the main checkout: it names the repo here, and its refs
+      // are what a commit or checkout changes.
+      const common = `${facts.main}/.git`;
+      this.git[key] = { ...facts, repo: JSON.stringify([on, common]) };
+      if (!on) this.watch(common, cx);
     } catch {
       // Couldn't ask (the machine is away): keep what it showed, look again later.
       this.git[key] ??= null;
@@ -542,12 +509,31 @@ export default class Spaces extends View {
     return out.filter(r => this.shown.has(r.w.id));
   }
 
+  // Writes what git said about each space to the "spaces" store, and drops closed spaces.
+  // This mod is the store's authority: its entry replaces whatever was there. Spaces git
+  // wasn't asked about yet keep their entry until it answers. The store writes only on change.
+  // `ps`: panes(), read once by the caller.
+  publish(sp, ps) {
+    for (const w of sp) {
+      const key = where(w, ps);
+      if (!(key in this.git)) continue;
+      const g = this.git[key];
+      const git = g && { branch: g.branch, ahead: g.ahead, behind: g.behind, top: g.top, main: g.main, linked: g.linked, remote: g.remote };
+      this.store.set(w.id, { git });
+    }
+    this.store.keep(sp.map((w) => w.id));
+  }
+
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed) {
     const all = this.ordered();
     const rows = collapsed ? all : this.visible(all);
     const ps = panes();
     this.names = names(all, ps);
+    // Other mods (custom-picker) show the same names; they don't nest worktrees, so they get full ones.
+    const full = names(all.map((r) => ({ ...r, tree: null })), ps);
+    if (JSON.stringify(full) !== JSON.stringify(shared("custom.space.names") ?? {})) setShared("custom.space.names", full);
+    this.publish(spaces(), ps);
     this.parents = new Set(all.map((r) => r.parent).filter(Boolean));
     const draw = (r) => {
       if (collapsed) return [this.compact(r, t)];
