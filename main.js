@@ -425,6 +425,12 @@ export default class Spaces extends View {
       if (it?.tab) this.cursor = `s:${it.space}`;
       else if (it && this.open.has(it.space)) this.setOpen(it.space, false);
       else if (it?.parent) this.cursor = `s:${it.parent}`;
+    } else if (k === "x" && it) {
+      // Herdr asks before it closes a space, and before a tab that would take its space along.
+      if (it.tab) {
+        this.cursor = (items[at + 1] ?? items[at - 1])?.key ?? null;
+        run("tab.close", { id: it.tab });
+      } else run("space.close", { id: it.space });
     } else if (k === "enter") open();
     else if (k === "escape" || k === "ctrl-l") leave();
     else return;
