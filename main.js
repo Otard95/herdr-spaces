@@ -39,6 +39,23 @@ const INDENT = 27;
 const GUIDE = 16;
 const where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
+
+// keys.json sends "custom-spaces.tab-N" and "custom-spaces.space-N" here instead of
+// tab.select:N and space.select:N, which show an error toast when there's no such one.
+// Tabs count as tab.select counts them: settled tabs are put away.
+function selectByNumber(command) {
+  const [, kind, n] = /^(tab|space)-([0-9]+)$/.exec(command) ?? [];
+  const index = Number(n);
+  if (!kind || index < 1) return;
+  const all = spaces();
+  if (kind === "space") {
+    if (index <= all.length) run("space.select", { index });
+    return;
+  }
+  const tabs = all.find((s) => s.active)?.tabs.filter((c) => !c.settled) ?? [];
+  if (index <= tabs.length) run("tab.select", { index });
+}
+
 // Changes made outside Herdr (an editor's save, a commit in another app): looked
 // for this often, in repos the list shows, while the window is in front.
 const FALLBACK = 60000;
@@ -173,7 +190,11 @@ export default class Spaces extends View {
     if (active) this.open.add(active.id);
     cx.spawn(async (cx) => {
       for (;;) {
-        if (await nextCommand() !== "focus") continue;
+        const command = await nextCommand();
+        if (command !== "focus") {
+          selectByNumber(command);
+          continue;
+        }
         this.handle.focus();
         // Start on the tab in front, when the list shows it; else on the active space.
         const active = spaces().find((s) => s.active);
