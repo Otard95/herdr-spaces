@@ -143,6 +143,9 @@ function names(rows, ps) {
 
 // What a stored color name looks like on an avatar (the same in every mod
 // that draws space avatars): one strong color per hue, light and dark alike.
+// Rows always have a border, clear unless the keyboard points at them: a border that
+// comes and goes would shift the row's content.
+const CLEAR = "#00000000";
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 
 // A space speaks up only when something in it needs you.
@@ -534,7 +537,7 @@ export default class Spaces extends View {
       .cursor_pointer()
       .when(shown, (el) => el.bg(t.selected))
       .when(!shown, (el) => el.hover((s) => s.bg(t.hover)))
-      .when(this.cursor === `t:${c.id}` && this.handle.is_focused(), (el) => el.border_1().border_color(t.accent))
+      .border_1().border_color(this.cursor === `t:${c.id}` && this.handle.is_focused() ? t.accent : CLEAR)
       .on_click(() => this.selectTab(w.id, c.id))
       .when(Boolean(pic), (el) => el.child(pic))
       .child(div().flex_initial().min_w(0).truncate().text_color(shown ? t.foreground : t.muted).child(name))
@@ -745,7 +748,7 @@ export default class Spaces extends View {
       .rounded(8)
       .when(on, (el) => el.bg(t.selected))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
-      .when(pointed, (el) => el.border_1().border_color(t.accent))
+      .border_1().border_color(pointed ? t.accent : CLEAR)
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
         div().absolute().left(0).right(0).h(2).bg(t.accent)
@@ -817,7 +820,7 @@ export default class Spaces extends View {
       .items_center()
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
-      .when(this.cursor === `s:${w.id}` && this.handle.is_focused(), (el) => el.border_1().border_color(t.accent))
+      .border_1().border_color(this.cursor === `s:${w.id}` && this.handle.is_focused() ? t.accent : CLEAR)
       .on_click(() => run("space.select", { id: w.id }))
       .child(this.icon(w, tree, t))
       .when(waiting, (el) => el.child(div().absolute().top(-3).right(1).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status)))));
