@@ -231,6 +231,11 @@ export default class Spaces extends View {
           selectByNumber(command);
           continue;
         }
+        // A visit to the rail shows the full list; render() puts the rail back on leaving.
+        if (narrow()) {
+          this.peeking = true;
+          run("layout.resize", { id: "sidebar", px: shared("sidebar.width") ?? 268 });
+        }
         this.handle.focus();
         // Start on the tab in front, when the list shows it; else on the active space.
         const active = spaces().find((s) => s.active);
@@ -456,6 +461,13 @@ export default class Spaces extends View {
     ]);
   }
 
+  // Back to the rail after a visit that expanded it.
+  unpeek() {
+    if (!this.peeking) return;
+    this.peeking = false;
+    run("layout.resize", { id: "sidebar", px: window()?.platform === "macos" ? 76 : 44 });
+  }
+
   selectTab(space, tab) {
     run("space.select", { id: space });
     run("tab.select", { id: tab });
@@ -465,7 +477,10 @@ export default class Spaces extends View {
     const items = this.reachable();
     const at = items.findIndex((it) => it.key === this.cursor);
     const it = items[at];
-    const leave = () => run("pane.go", { direction: "right" });
+    const leave = () => {
+      this.unpeek();
+      run("pane.go", { direction: "right" });
+    };
     const open = () => {
       if (it?.tab) this.selectTab(it.space, it.tab);
       else if (it) run("space.select", { id: it.space });
@@ -715,9 +730,6 @@ export default class Spaces extends View {
     const hasTabs = (w.tabs ?? []).length > 0 || this.parents?.has(w.id);
     const isOpen = this.open.has(w.id);
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
-    const colors = shared("space.colors") ?? {};
-    const color = colors[w.id] ?? "ansi6";
-    const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
@@ -763,8 +775,7 @@ export default class Spaces extends View {
         h_flex()
           .gap(9)
           .items_center()
-          .when(Boolean(tree), el => el.child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree, el => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child([...label][0]?.toUpperCase() ?? "?")))
+          .child(this.icon(w, tree, t))
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(label))
           .child(g ? this.gitTail(g, label, t) : div().flex_1())
           .when(hasTabs, (el) => el.child(div().id(`space-fold-${w.id}`).flex_none().p(2).rounded(4).text_color(t.dim)
@@ -779,7 +790,18 @@ export default class Spaces extends View {
       );
   }
 
-  compact({ w, i }, t) {
+  // A space's icon: a worktree's branch, else its colored avatar with its first letter.
+  icon(w, tree, t) {
+    if (tree) return svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim);
+    const label = this.names?.[w.id] ?? w.name;
+    const color = (shared("space.colors") ?? {})[w.id] ?? "ansi6";
+    const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
+    return h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center()
+      .text_size(10.5).font_bold().text_color("#ffffff").child([...label][0]?.toUpperCase() ?? "?");
+  }
+
+  compact({ w, tree }, t) {
+    const waiting = w.status === "blocked" || w.status === "done";
     return railCell(h_flex()
       .id(`space-${w.id}`)
       .relative()
@@ -792,12 +814,15 @@ export default class Spaces extends View {
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .when(this.cursor === `s:${w.id}` && this.handle.is_focused(), (el) => el.border_1().border_color(t.accent))
       .on_click(() => run("space.select", { id: w.id }))
-      .child(div().text_color(w.active ? t.foreground : t.muted).child(String(i + 1)))
-      .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
+      .child(this.icon(w, tree, t))
+      .when(waiting, (el) => el.child(div().absolute().top(-3).right(1).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status)))));
   }
 
   render() {
     const t = theme();
+    // A backup for leaving by global keys (Alt+L), which this view hears nothing of:
+    // it redraws when something it shows changes. Not during a render: the resize redraws.
+    if (this.peeking && !this.handle.is_focused()) Promise.resolve().then(() => this.unpeek());
     const collapsed = narrow();
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
@@ -821,6 +846,7 @@ export default class Spaces extends View {
       if (this.activeAt >= 0) this.scroll.scroll_to_item(this.activeAt);
     }
     return v_flex().id("spaces").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
+      .on_mouse_down_out(() => this.unpeek())
       .size_full().min_h(0).bg(t.chrome).text_size(13)
       .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
         .when(collapsed, el => el.pl(0).pr(0).justify_center())
