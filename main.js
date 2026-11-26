@@ -231,6 +231,8 @@ export default class Spaces extends View {
           selectByNumber(command);
           continue;
         }
+        // Herdr hands the keyboard back here when its confirm dialog closes.
+        this.asking = false;
         // A visit to the rail shows the full list; render() puts the rail back on leaving.
         if (narrow()) {
           this.peeking = true;
@@ -499,6 +501,9 @@ export default class Spaces extends View {
       else if (it?.parent) this.cursor = `s:${it.parent}`;
     } else if (k === "x" && it) {
       // Herdr asks before it closes a space, and before a tab that would take its space along.
+      // Its dialog takes the keyboard for a while: the rail stays expanded meanwhile.
+      const last = spaces().find((s) => s.id === it.space)?.tabs.length === 1;
+      if (!it.tab || last) this.asking = true;
       if (it.tab) {
         this.cursor = (items[at + 1] ?? items[at - 1])?.key ?? null;
         run("tab.close", { id: it.tab });
@@ -822,7 +827,7 @@ export default class Spaces extends View {
     const t = theme();
     // A backup for leaving by global keys (Alt+L), which this view hears nothing of:
     // it redraws when something it shows changes. Not during a render: the resize redraws.
-    if (this.peeking && !this.handle.is_focused()) Promise.resolve().then(() => this.unpeek());
+    if (this.peeking && !this.asking && !this.handle.is_focused()) Promise.resolve().then(() => this.unpeek());
     const collapsed = narrow();
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
