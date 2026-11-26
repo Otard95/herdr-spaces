@@ -56,6 +56,39 @@ function selectByNumber(command) {
   if (index <= tabs.length) run("tab.select", { index });
 }
 
+// keys.json sends "custom-spaces.attention" here: focuses the agent that needs you, else
+// one that finished unseen ("done" means unseen), the latest first, not the focused one.
+const URGENCY = { blocked: 0, done: 1 };
+
+// The space shown before this one, like tmux's last session. The view notes the shown
+// space on every render; keys.json sends "custom-spaces.last-space" to go back to it.
+const recent = { shown: /** @type {string | null} */ (null), before: /** @type {string | null} */ (null) };
+function noteShown(/** @type {{ id: string, active: boolean }[]} */ all) {
+  const shown = all.find((s) => s.active)?.id ?? null;
+  if (shown === recent.shown) return;
+  if (recent.shown) recent.before = recent.shown;
+  recent.shown = shown;
+}
+// keys.json sends "custom-spaces.compact" here: the rail and back, as the sidebar button in
+// workspace-chrome does, with the same shared values so the two stay in step.
+function toggleCompact() {
+  const width = find(layout(), "sidebar")?.size?.px;
+  if (!narrow()) setShared("sidebar.width", width);
+  setShared("sidebar.collapsed", !narrow());
+  run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
+}
+
+function showLastSpace() {
+  if (recent.before && spaces().some((s) => s.id === recent.before)) run("space.select", { id: recent.before });
+}
+function focusAttention() {
+  const changed = new Map(spaces().flatMap((s) => s.tabs.map((c) => [c.id, c.changed_at ?? 0])));
+  const waiting = panes()
+    .filter((p) => p.terminal && !p.focused && p.status in URGENCY)
+    .sort((a, b) => URGENCY[a.status] - URGENCY[b.status] || changed.get(b.tab) - changed.get(a.tab));
+  if (waiting[0]) run("agent.focus", { terminal: waiting[0].terminal });
+}
+
 // Changes made outside Herdr (an editor's save, a commit in another app): looked
 // for this often, in repos the list shows, while the window is in front.
 const FALLBACK = 60000;
@@ -191,6 +224,9 @@ export default class Spaces extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
+        if (command === "attention") focusAttention();
+        if (command === "last-space") showLastSpace();
+        if (command === "compact") toggleCompact();
         if (command !== "focus") {
           selectByNumber(command);
           continue;
@@ -765,6 +801,7 @@ export default class Spaces extends View {
     const collapsed = narrow();
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
+    noteShown(sp);
     const ids = new Set(sp.map(p => p.id));
     const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
     let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
