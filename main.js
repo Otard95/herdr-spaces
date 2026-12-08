@@ -461,7 +461,7 @@ export default class Spaces extends View {
   // What the keyboard can reach, in list order: spaces not under a folded machine, and their listed tabs.
   reachable() {
     return this.visible(this.ordered()).filter((r) => !this.folded.has(r.w.machine ?? null)).flatMap((r) => [
-      { key: `s:${r.w.id}`, space: r.w.id, parent: r.parent },
+      { key: `s:${r.w.id}`, space: r.w.id, parent: r.parent, standIn: r.w.standIn },
       ...this.tabsOf(r.w).map((c) => ({ key: `t:${c.id}`, space: r.w.id, tab: c.id })),
     ]);
   }
@@ -497,12 +497,15 @@ export default class Spaces extends View {
     else if (k === "l") {
       const folded = it && !it.tab && !this.open.has(it.space);
       if (folded) this.setOpen(it.space, true);
+      else if (it?.standIn) this.cursor = items[at + 1]?.key ?? this.cursor;
       else open();
     } else if (k === "h") {
       if (it?.tab) this.cursor = `s:${it.space}`;
       else if (it && this.open.has(it.space)) this.setOpen(it.space, false);
       else if (it?.parent) this.cursor = `s:${it.parent}`;
-    } else if (k === "x" && it) {
+    } else if (it?.standIn && k === "enter") {
+      this.setOpen(it.space, !this.open.has(it.space));
+    } else if (k === "x" && it && !it.standIn) {
       // Herdr asks before it closes a space, and before a tab that would take its space along.
       // Its dialog takes the keyboard for a while: the rail stays expanded meanwhile.
       const last = spaces().find((s) => s.id === it.space)?.tabs.length === 1;
@@ -567,6 +570,16 @@ export default class Spaces extends View {
     const placed = new Set(); // repos whose worktrees are listed (under the first of its spaces)
     for (const r of list) {
       if (nested(r)) continue;
+      // Worktrees of a repo with no space in its main checkout: under a stand-in row for it.
+      if (r.g?.linked) {
+        if (placed.has(r.g.repo)) continue;
+        placed.add(r.g.repo);
+        const kids = list.filter((k) => k.g?.linked && k.g.repo === r.g.repo);
+        const stand = this.standIn(r, kids);
+        out.push({ w: stand, i: -1, g: null, tree: null });
+        kids.forEach((k, n) => out.push({ ...k, parent: stand.id, tree: n === kids.length - 1 ? "└─" : "├─" }));
+        continue;
+      }
       out.push({ ...r, tree: null });
       if (!r.g || r.g.linked || placed.has(r.g.repo)) continue;
       placed.add(r.g.repo);
@@ -576,23 +589,46 @@ export default class Spaces extends View {
     // Simulate the batch so later indexes include earlier moves. An attempted
     // write can lose a sync conflict: allow the echo to settle before retrying.
     const order = sp.map(w => w.id);
-    const target = out.map(r => r.w.id);
+    const target = out.filter(r => !r.w.standIn).map(r => r.w.id);
     const key = JSON.stringify([order, target, machines()]);
     if (order.every((id, i) => id === target[i])) {
       this.ordering = null;
     } else if (this.ordering?.key !== key || this.orderingDue(Date.now())) {
       const moved = new Set();
       this.ordering = { key, at: Date.now(), machines: [] };
-      for (let i = 0; i < out.length; i++) {
-        const from = order.indexOf(out[i].w.id);
+      for (let i = 0; i < target.length; i++) {
+        const from = order.indexOf(target[i]);
         if (from === i) continue;
-        run("space.move", { id: out[i].w.id, index: i + 1 });
-        moved.add(out[i].w.machine ?? null);
+        run("space.move", { id: target[i], index: i + 1 });
+        moved.add(sp.find(w => w.id === target[i])?.machine ?? null);
         order.splice(i, 0, order.splice(from, 1)[0]);
       }
       this.ordering.machines = [...moved];
     }
-    return out.filter(r => this.shown.has(r.w.id));
+    return out.filter(r => r.w.standIn ? out.some(k => k.parent === r.w.id && this.shown.has(k.w.id)) : this.shown.has(r.w.id));
+  }
+
+  // A row standing in for a repo's main checkout, which has no space: Herdr knows nothing
+  // of it. Named after the repo, colored like its first worktree, and showing
+  // the most urgent status among them. Unfolded the first time it shows.
+  standIn(r, kids) {
+    const id = `repo:${r.w.machine ?? ""}:${r.g.repo}`;
+    this.standIns ??= new Set();
+    // shortcut: unfolds again after a restart even if folded before; keep a folded list if that annoys.
+    if (!this.standIns.has(id)) {
+      this.standIns.add(id);
+      this.open.add(id);
+    }
+    const statuses = kids.map((k) => k.w.status);
+    return {
+      id, standIn: true, named: true, active: false, tabs: [],
+      // The checkout's folder is often its branch (project/main): the remote names the repo.
+      name: r.g.remote?.at(-1) ?? base(r.g.main),
+      machine: r.w.machine ?? null,
+      first: kids[0].w.id,
+      color: (shared("space.colors") ?? {})[kids[0].w.id],
+      status: statuses.includes("blocked") ? "blocked" : statuses.includes("done") ? "done" : null,
+    };
   }
 
   // Writes what git said about each space to the "spaces" store, and drops closed spaces.
@@ -775,10 +811,11 @@ export default class Spaces extends View {
         if (from !== null && over === w.id && from !== w.id) {
           const index = spaces().findIndex(s => s.id === w.id);
           if (index !== -1) run("space.move", { id: from, index: index + 1 });
-        } else if (from === w.id) run("space.select", { id: w.id });
+        } else if (from === w.id && w.standIn) this.setOpen(w.id, !this.open.has(w.id));
+        else if (from === w.id) run("space.select", { id: w.id });
         cx.notify();
       })
-      .on_mouse_down("right", () => this.menu(w))
+      .on_mouse_down("right", () => { if (!w.standIn) this.menu(w); })
       .child(
         h_flex()
           .gap(9)
@@ -802,7 +839,7 @@ export default class Spaces extends View {
   icon(w, tree, t) {
     if (tree) return svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim);
     const label = this.names?.[w.id] ?? w.name;
-    const color = (shared("space.colors") ?? {})[w.id] ?? "ansi6";
+    const color = w.color ?? (shared("space.colors") ?? {})[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     return h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center()
       .text_size(10.5).font_bold().text_color("#ffffff").child([...label][0]?.toUpperCase() ?? "?");
@@ -821,7 +858,7 @@ export default class Spaces extends View {
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .border_1().border_color(this.cursor === `s:${w.id}` && this.handle.is_focused() ? t.accent : CLEAR)
-      .on_click(() => run("space.select", { id: w.id }))
+      .on_click(() => run("space.select", { id: w.standIn ? w.first : w.id }))
       .child(this.icon(w, tree, t))
       .when(waiting, (el) => el.child(div().absolute().top(-3).right(1).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status)))));
   }
