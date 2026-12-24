@@ -466,6 +466,34 @@ export default class Spaces extends View {
     ]);
   }
 
+  // Moves a space past the next one (by 1) or the one before (by -1) at its level: among
+  // the top rows of its machine, or among the worktrees under the same row. Its worktrees
+  // move with it. Stand-in rows move too: that moves their worktrees.
+  moveSpace(id, by) {
+    const all = this.ordered();
+    const row = all.find((r) => r.w.id === id);
+    if (!row) return;
+    const parentOf = (r) => r.parent ?? null;
+    const machine = (r) => r.w.machine ?? null;
+    const level = all.filter((r) => parentOf(r) === parentOf(row));
+    const i = level.indexOf(row);
+    let j = i + by;
+    while (level[j] && machine(level[j]) !== machine(row)) j += by;
+    if (!level[j]) return;
+    [level[i], level[j]] = [level[j], level[i]];
+    const walk = (parent) => (parent === parentOf(row) ? level : all.filter((r) => parentOf(r) === parent))
+      .flatMap((r) => [r, ...walk(r.w.id)]);
+    const target = walk(null).filter((r) => !r.w.standIn).map((r) => r.w.id);
+    // As ordered() does: simulate the moves so later indexes include earlier ones.
+    const order = spaces().map((w) => w.id);
+    target.forEach((sid, n) => {
+      const from = order.indexOf(sid);
+      if (from === n || from < 0) return;
+      run("space.move", { id: sid, index: n + 1 });
+      order.splice(n, 0, order.splice(from, 1)[0]);
+    });
+  }
+
   // Back to the rail after a visit that expanded it.
   unpeek() {
     if (!this.peeking) return;
@@ -492,7 +520,11 @@ export default class Spaces extends View {
       leave();
     };
     const k = e.keystroke;
-    if (k === "j") this.cursor = items[Math.min(at + 1, items.length - 1)]?.key ?? null;
+    if ((k === "ctrl-j" || k === "ctrl-k") && it) {
+      const by = k === "ctrl-j" ? 1 : -1;
+      if (it.tab) run("tab.move", { id: it.tab, by });
+      else this.moveSpace(it.space, by);
+    } else if (k === "j") this.cursor = items[Math.min(at + 1, items.length - 1)]?.key ?? null;
     else if (k === "k") this.cursor = items[Math.max(at - 1, 0)]?.key ?? null;
     else if (k === "l") {
       const folded = it && !it.tab && !this.open.has(it.space);
